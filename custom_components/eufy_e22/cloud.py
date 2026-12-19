@@ -1441,16 +1441,27 @@ class EufyCloudClient:
         context = ssl.create_default_context()
         context.load_cert_chain(cert_path, key_path)
 
-        # The app names its client like this. The broker grants the light topics
-        # to the certificate that this name belongs to.
+        # The broker refuses the link ("Not authorized") unless the client id
+        # follows the app's format and the username is the certificate's thing
+        # name, as eufy-clean does for the same aiot-mqtt broker.
         user_id = str(self._auth.get("user_id", ""))
         client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
-            client_id=f"android-eufy_life-{user_id}-{self.openudid}",
+            client_id=f"android-{info.get('app_name') or 'eufy_life'}-eufy_android_{self.openudid}_{info.get('user_id') or user_id}-{int(time.time() * 1000)}",
             clean_session=True,
             protocol=mqtt.MQTTv311,
         )
         client.tls_set_context(context)
+        # Commands must carry the same identity: the app's client id (without
+        # the timestamp) and the broker's user id as the account. With the old
+        # values the broker acks the publish but the lights never answer.
+        self._mqtt_user = str(info.get("user_id") or user_id)
+        self._envelope_id = (
+            f"android-{info.get('app_name') or 'eufy_life'}-eufy_android_"
+            f"{self.openudid}_{self._mqtt_user}"
+        )
+        if info.get("thing_name"):
+            client.username_pw_set(str(info["thing_name"]))
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         client.on_subscribe = self._on_subscribe
@@ -1635,13 +1646,13 @@ class EufyCloudClient:
             # cloud hint, and a command costs nothing when the light is away.
             _LOGGER.debug("Sending to %s while the cloud says it is offline", device.serial)
 
-        frame = build_frame(cmd, device.account_id, fields)
+        frame = build_frame(cmd, self._mqtt_user, fields)
         self._msg_seq = (self._msg_seq + 1) % 1000
         envelope = {
             "head": {
                 "version": "1.0.0.1",
-                "client_id": f"android-eufy_life-{self._auth.get('user_id', '')}",
-                "sess_id": "1",
+                "client_id": self._envelope_id,
+                "sess_id": self._envelope_id,
                 "msg_seq": self._msg_seq,
                 "seed": "",
                 "timestamp": int(time.time()),
@@ -1651,7 +1662,7 @@ class EufyCloudClient:
             },
             "payload": json.dumps(
                 {
-                    "account_id": device.account_id,
+                    "account_id": self._mqtt_user,
                     "device_sn": device.serial,
                     "data": base64.b64encode(frame).decode(),
                     "trans": "",
